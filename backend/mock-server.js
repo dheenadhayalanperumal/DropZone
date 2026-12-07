@@ -25,6 +25,9 @@ let brand = {
   welcome_headline: 'Open a box every day — win amazing rewards!',
   opened_message: 'Congratulations! You unlocked a reward!',
   missed_message: 'This drop has closed. Catch the next one!',
+  logo_text: 'DZ',
+  festivals: [],
+  active_festival_id: null,
 };
 
 // Unique code pool (voucher_codes table)
@@ -204,7 +207,7 @@ const openedBoxes = {
 
 let nextRewardIssueId = 13;
 
-let whatsappSettings = { mode: 'simulation', phone_number_id: '', access_token: '', verify_token: 'dz-verify-token-2026', business_acct_id: '' };
+let whatsappSettings = { mode: 'simulation', phone_number_id: '', access_token: '', verify_token: 'dz-verify-token-2026', business_acct_id: '', enabled: 1, reward_template_name: 'dropzone_reward', reward_notify: 'rare' };
 
 let whatsappTemplates = [
   { id: 1, name: 'drop_reminder',       language: 'en', category: 'MARKETING', body: 'Hi {{1}}! Your daily DropZone box is open right now. Tap to open it before midnight! 🎁',    status: 'approved' },
@@ -220,6 +223,107 @@ let whatsappMessages = [
 ];
 
 let nextId = { voucher: 7, campaign: 3, template: 5, message: 4, user: 6, drop: 39 };
+
+whatsappTemplates.unshift({ id: nextId.template++, name: 'dropzone_reward', language: 'en', category: 'UTILITY',
+  body: "Hey [Name]! 🎉 You opened today's box at [Business Name] and won: [Prize]. Use code [CODE] at the counter. Valid for [Days] days. Reply STOP to unsubscribe.",
+  status: 'approved' });
+
+// ── Spin-to-Win port: OTP sessions, device tokens, issue tracking ────────────
+const otpSessions = {};       // sessionId -> { mobile, name, otp, campaign_id, optIn }
+const adminOtp = {};          // sessionId -> { mobile, otp }
+const adminTokens = new Set([MOCK_TOKEN]);
+const userTokens = {};        // token -> userId
+const userExtra = {};         // userId -> { mobile, marketing_opt_in }
+const issueMeta = {};         // `${userId}:${dropId}` -> { id, status, redeemed_at, wa_status }
+const optOuts = new Set();
+const campaignPool = {};      // campaignId -> [{ reward_id|null, weight }]
+const dailyVisits = {};       // `${userId}:${campaignId}:${YYYY-MM-DD}` -> hits
+function drawFromPool(cid) {
+  const rows = (campaignPool[cid] || []).filter((r) => r.weight > 0 && (r.reward_id === null || (() => {
+    const v = vouchers.find((x) => x.id === r.reward_id);
+    return v && Number(v.active) && (v.stock == null || v.stock > 0);
+  })()));
+  if (!(campaignPool[cid] || []).length) return { voucher: null, drawn: false };
+  const total = rows.reduce((a, r) => a + r.weight, 0);
+  if (!total) return { voucher: null, drawn: true };
+  let pick = require('crypto').randomInt(1, 1000001) / 1000000 * total;
+  for (const r of rows) { pick -= r.weight; if (pick <= 0) return { voucher: r.reward_id ? vouchers.find((x) => x.id === r.reward_id) : null, drawn: true }; }
+  return { voucher: null, drawn: true };
+}
+function poolView(cid) {
+  const rows = campaignPool[cid] || [];
+  const total = rows.reduce((a, r) => a + r.weight, 0);
+  return rows.map((r) => {
+    const v = r.reward_id ? vouchers.find((x) => x.id === r.reward_id) : null;
+    return { reward_id: r.reward_id, weight: r.weight, chance: total ? Math.round(r.weight / total * 10000) / 100 : 0,
+      title: v ? v.title : 'No reward', value: v?.value || null, type: v ? v.type : 'empty', is_rare: !!v?.is_rare };
+  });
+}
+let nextIssue = 1000;
+const uuid = () => require('crypto').randomUUID();
+const otp4 = () => String(1000 + Math.floor(Math.random() * 9000));
+const lastTen = (v) => String(v || '').replace(/\D/g, '').slice(-10);
+function userMobile(u) { return userExtra[u.id]?.mobile || lastTen(u.identifier); }
+function issueFor(userId, dropId) {
+  const key = `${userId}:${dropId}`;
+  if (!issueMeta[key]) issueMeta[key] = { id: nextIssue++, status: 'issued', redeemed_at: null, wa_status: 'simulated' };
+  return issueMeta[key];
+}
+function walletStatus(meta, expiresAt) {
+  if (meta.status === 'redeemed') return 'redeemed';
+  if (meta.status === 'expired') return 'expired';
+  if (expiresAt && new Date(expiresAt).getTime() < Date.now()) return 'expired';
+  return 'active';
+}
+function allIssues() {
+  const out = [];
+  for (const [uid, boxes] of Object.entries(openedBoxes)) {
+    const u = users.find((x) => x.id === Number(uid));
+    for (const [did, b] of Object.entries(boxes)) {
+      const drop = Object.values(campaignDrops).flat().find((d) => d.id === Number(did));
+      const camp = campaigns.find((c) => c.id === drop?.campaign_id);
+      const meta = b.reward ? issueFor(uid, did) : null;
+      out.push({ userId: Number(uid), user: u, dropId: Number(did), drop, camp, box: b, meta });
+    }
+  }
+  return out.sort((a, b) => new Date(a.box.opened_at) - new Date(b.box.opened_at));
+}
+const ms = (s) => (s ? new Date(s).getTime() : null);
+function claimShape(x) {
+  const v = vouchers.find((v) => v.id === x.box.reward_id) || {};
+  return {
+    id: x.meta.id, code: x.box.reward.code, status: walletStatus(x.meta, x.box.reward.expires_at),
+    title: x.box.reward.title, product: x.box.reward.value || v.description, image: x.box.reward.image, isRare: !!x.box.reward.is_rare,
+    userName: x.user?.name || 'Guest', userMobile: x.user ? userMobile(x.user) : '',
+    campaignName: x.camp?.name, dropIndex: x.drop?.drop_index,
+    spunAt: ms(x.box.opened_at), redeemedAt: ms(x.meta.redeemed_at), expiresAt: ms(x.box.reward.expires_at),
+  };
+}
+function recipients(segment) {
+  const issues = allIssues().filter((x) => x.meta);
+  return users.filter((u) => {
+    const mine = issues.filter((x) => x.userId === u.id);
+    const redeemed = mine.some((x) => x.meta.status === 'redeemed');
+    if (segment === 'redeemed') return redeemed;
+    if (segment === 'non-redeemed') return !redeemed;
+    if (segment === 'unused') return mine.some((x) => walletStatus(x.meta, x.box.reward.expires_at) === 'active');
+    return true;
+  }).filter((u) => lastTen(userMobile(u)).length === 10 && !optOuts.has(userMobile(u)));
+}
+
+// A live demo campaign that started 3 days ago, so today's box is openable.
+(() => {
+  const start = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
+  const c = { id: nextId.campaign++, name: 'Daily Drop — Demo', description: 'A box a day for 30 days.', type: 'daily', duration_days: 30, custom_duration_days: null, grace_hours: 0, timezone: 'UTC', start_date: start, end_date: null, active: 1, drop_count: 30, enrolled: 0 };
+  campaigns.push(c);
+  vouchers.push({ id: nextId.voucher++, title: 'Free Meal', description: 'Any main course on us', type: 'free_item', value: 'Any main course', code_mode: 'shared', shared_code: 'FREEMEAL', stock: 20, validity_days: null, validity_hours: 24, active: 1, is_rare: 1, issued: 0, redeemed: 0, expired: 0 });
+  campaignDrops[c.id] = generateDrops(c);
+  // Spec 7.2 example weights; days stay unassigned so every box draws from the pool.
+  campaignPool[c.id] = [
+    { reward_id: nextId.voucher - 1, weight: 2 }, { reward_id: 2, weight: 15 },
+    { reward_id: 3, weight: 30 }, { reward_id: 1, weight: 15 }, { reward_id: null, weight: 30 },
+  ];
+})();
 
 // ── Drop generation (mirrors DropEngine::generateDrops) ──────────────────────
 function generateDrops(campaign) {
@@ -290,10 +394,16 @@ function generateDrops(campaign) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** Drop row + reward columns joined from its voucher (as AdminController::listDrops does). */
+function withReward(d) {
+  const v = d.reward_id ? vouchers.find((x) => x.id === Number(d.reward_id)) : null;
+  return { ...d, reward_title: v?.title || null, reward_type: v?.type || null, reward_value: v?.value || null, reward_image: v?.image || null, reward_is_rare: v?.is_rare ? 1 : 0 };
+}
+
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-User-Id,X-User-Identifier,Idempotency-Key');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-User-Id,X-User-Identifier,X-User-Token,Idempotency-Key');
 }
 
 function json(res, data, status = 200) {
@@ -333,6 +443,322 @@ const server = http.createServer(async (req, res) => {
 
   // Preflight
   if (method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
+
+  // ── Customer token → legacy X-User-Id so the calendar/open handlers work ──
+  const userToken = req.headers['x-user-token'];
+  if (userToken) {
+    const uid = userTokens[userToken];
+    if (!uid) return err(res, 'session_expired', 'Session expired. Please sign in again.', 401);
+    req.headers['x-user-id'] = String(uid);
+  }
+  const ADMIN_PATH = path.startsWith('/api/admin') && !path.startsWith('/api/admin/auth/request')
+    && !path.startsWith('/api/admin/auth/verify') && !path.startsWith('/api/admin/auth/resend');
+  if (ADMIN_PATH) {
+    const t = (req.headers['authorization'] || '').replace(/^Bearer\s+/, '');
+    if (!adminTokens.has(t)) return err(res, 'unauthorized', 'Admin session expired. Sign in again.', 401);
+  }
+
+  // ── Reward pool ──
+  const poolMatch = path.match(/^\/api\/admin\/campaigns\/(\d+)\/pool$/);
+  if (poolMatch) {
+    const cid = Number(poolMatch[1]);
+    if (method === 'PUT') {
+      const b = await readBody(req);
+      const seen = new Set();
+      const rows = [];
+      for (const r of b.pool || []) {
+        const rid = r.reward_id === null || r.reward_id === '' || r.reward_id === undefined ? null : Number(r.reward_id);
+        const key = rid ?? 'none';
+        if (seen.has(key)) return err(res, 'duplicate', 'Each reward can appear in the pool only once.', 422);
+        seen.add(key);
+        const w = Number(r.weight) || 0;
+        if (w < 0 || w > 9999) return err(res, 'bad_weight', 'Weights must be between 0 and 9999.', 422);
+        if (rid !== null) {
+          const v = vouchers.find((x) => x.id === rid);
+          if (!v) return err(res, 'unknown_reward', `Reward #${rid} does not exist.`, 422);
+          if (v.type === 'empty') return err(res, 'empty_reward', 'Use "No reward" instead of an empty-type reward in the pool.', 422);
+        }
+        rows.push({ reward_id: rid, weight: w });
+      }
+      if (rows.length && rows.reduce((a, r) => a + r.weight, 0) <= 0) return err(res, 'empty_pool', 'At least one pool entry needs a weight above 0.', 422);
+      campaignPool[cid] = rows;
+    }
+    return json(res, { pool: poolView(cid) });
+  }
+
+  // ── Reward stats (configured vs actual) ──
+  const statsMatch = path.match(/^\/api\/admin\/campaigns\/(\d+)\/reward-stats$/);
+  if (statsMatch && method === 'GET') {
+    const cid = Number(statsMatch[1]);
+    const c = campaigns.find((x) => x.id === cid);
+    if (!c) return err(res, 'not_found', 'Campaign not found', 404);
+    const dropIds = new Set((campaignDrops[cid] || []).map((d) => d.id));
+    const today = new Date().toISOString().slice(0, 10);
+    const opens = [];
+    for (const byDrop of Object.values(openedBoxes)) {
+      for (const [dropId, b] of Object.entries(byDrop)) if (dropIds.has(Number(dropId))) opens.push(b);
+    }
+    const total = opens.length;
+    const pct = (n) => total ? Math.round(n / total * 1000) / 10 : 0;
+    const actual = new Map();   // reward_id -> count (only boxes that yielded a reward)
+    let emptyN = 0;
+    for (const b of opens) {
+      if (!b.reward) { emptyN++; continue; }
+      actual.set(b.reward_id, (actual.get(b.reward_id) || 0) + 1);
+    }
+    const t = opens.filter((b) => String(b.opened_at).slice(0, 10) === today);
+    const tEmpty = t.filter((b) => !b.reward).length;
+    const pool = campaignPool[cid] || [];
+    const totalW = pool.reduce((a, r) => a + r.weight, 0);
+    const rows = pool.map((r) => {
+      const v = r.reward_id ? vouchers.find((x) => x.id === r.reward_id) : null;
+      const n = r.reward_id === null ? emptyN : (actual.get(r.reward_id) || 0);
+      return { reward_id: r.reward_id, title: r.reward_id === null ? 'No reward' : (v ? v.title : `Reward #${r.reward_id}`),
+        type: r.reward_id === null ? 'empty' : (v ? v.type : 'custom'), is_rare: !!v?.is_rare,
+        configured_pct: totalW ? Math.round(r.weight / totalW * 1000) / 10 : 0, actual_count: n, actual_pct: pct(n) };
+    });
+    const listed = new Set(pool.map((r) => r.reward_id).filter((x) => x !== null));
+    for (const [rid, n] of actual) {
+      if (listed.has(rid)) continue;
+      const v = vouchers.find((x) => x.id === rid);
+      rows.push({ reward_id: rid, title: v ? v.title : `Reward #${rid}`, type: v ? v.type : 'custom', is_rare: !!v?.is_rare,
+        configured_pct: 0, actual_count: n, actual_pct: pct(n) });
+    }
+    return json(res, {
+      campaign: { id: c.id, name: c.name, timezone: c.timezone || 'UTC', type: c.type, start_date: c.start_date, end_date: c.end_date },
+      total_opens: total,
+      today: { opens: t.length, rewards: t.length - tEmpty, empty: tEmpty, rare: t.filter((b) => b.reward?.is_rare).length },
+      rows,
+    });
+  }
+
+  // ── Customer OTP ──
+  if (path === '/api/lead/check' && method === 'GET') {
+    const m = lastTen(url.searchParams.get('mobile'));
+    const u = users.find((x) => userMobile(x) === m);
+    return json(res, u ? { known: true, name: u.name } : { known: false });
+  }
+  if (path === '/api/lead' && method === 'POST') {
+    const b = await readBody(req);
+    const mobile = lastTen(b.mobile);
+    if (mobile.length !== 10) return err(res, 'bad_mobile', 'Enter a valid 10-digit mobile number.', 422);
+    const known = users.find((x) => userMobile(x) === mobile);
+    const name = known?.name || String(b.name || '').trim();
+    if (!name) return err(res, 'bad_name', 'Please enter your name.', 422);
+    const id = uuid();
+    otpSessions[id] = { mobile, name, otp: otp4(), campaign_id: b.campaign_id, optIn: !!b.marketingOptIn };
+    console.log(`[mock] customer OTP for ${mobile}: ${otpSessions[id].otp}`);
+    return json(res, { sessionId: id, mobile, name, isReturning: !!known, devOtp: otpSessions[id].otp });
+  }
+  if (path === '/api/resend' && method === 'POST') {
+    const b = await readBody(req);
+    const s = otpSessions[b.sessionId];
+    if (!s) return err(res, 'no_session', 'Session not found. Start again.', 404);
+    s.otp = otp4();
+    return json(res, { resent: true, devOtp: s.otp });
+  }
+  if (path === '/api/verify' && method === 'POST') {
+    const b = await readBody(req);
+    const s = otpSessions[b.sessionId];
+    if (!s) return err(res, 'no_session', 'Code expired. Enter your number again.', 404);
+    if (String(b.code) !== s.otp) return err(res, 'bad_code', 'Incorrect code. Please try again.', 422);
+    delete otpSessions[b.sessionId];
+    let u = users.find((x) => userMobile(x) === s.mobile);
+    if (!u) {
+      u = { id: nextId.user++, name: s.name, identifier: '+91' + s.mobile, created_at: new Date().toISOString(), campaigns: 1, rewards: 0 };
+      users.push(u);
+    }
+    userExtra[u.id] = { mobile: s.mobile, marketing_opt_in: s.optIn ? 1 : 0 };
+    const token = uuid().replace(/-/g, '');
+    userTokens[token] = u.id;
+    return json(res, { verified: true, token, user: { id: u.id, name: u.name, mobile: s.mobile, identifier: u.identifier } });
+  }
+  if (path === '/api/me' && method === 'GET') {
+    const u = users.find((x) => x.id === Number(req.headers['x-user-id']));
+    if (!u) return err(res, 'unknown_user', 'Sign in first', 401);
+    return json(res, { id: u.id, name: u.name, mobile: userMobile(u), identifier: u.identifier });
+  }
+  if (path === '/api/me/logout' && method === 'POST') {
+    if (userToken) delete userTokens[userToken];
+    return json(res, { ok: true });
+  }
+  if (path === '/api/me/coupons' && method === 'GET') {
+    const uid = Number(req.headers['x-user-id']);
+    const coupons = allIssues().filter((x) => x.userId === uid && x.meta).reverse().map((x) => {
+      const c = claimShape(x);
+      const d = (v) => (v ? new Date(v).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : null);
+      return { id: c.id, title: c.title, product: c.product, image: c.image, code: c.code, status: c.status, isRare: c.isRare,
+        store: brand.name, wonOn: d(x.box.opened_at), validUntil: d(x.box.reward.expires_at), dropIndex: c.dropIndex, campaignName: c.campaignName };
+    });
+    return json(res, { coupons });
+  }
+
+  // ── Admin OTP ──
+  if (path === '/api/admin/auth/request' && method === 'POST') {
+    const b = await readBody(req);
+    const mobile = lastTen(b.mobile);
+    if (mobile.length !== 10) return err(res, 'bad_mobile', 'Enter a valid 10-digit mobile number.', 422);
+    const id = uuid();
+    adminOtp[id] = { mobile, otp: otp4() };
+    console.log(`[mock] admin OTP for ${mobile}: ${adminOtp[id].otp}`);
+    return json(res, { sessionId: id, mobile, devOtp: adminOtp[id].otp });
+  }
+  if (path === '/api/admin/auth/resend' && method === 'POST') {
+    const b = await readBody(req);
+    const s = adminOtp[b.sessionId];
+    if (!s) return err(res, 'no_session', 'Code expired or not requested.', 404);
+    s.otp = otp4();
+    return json(res, { resent: true, devOtp: s.otp });
+  }
+  if (path === '/api/admin/auth/verify' && method === 'POST') {
+    const b = await readBody(req);
+    const s = adminOtp[b.sessionId];
+    if (!s) return err(res, 'no_session', 'Code expired or not requested.', 404);
+    if (String(b.code) !== s.otp) return err(res, 'bad_code', 'Incorrect code. Please try again.', 422);
+    delete adminOtp[b.sessionId];
+    const token = uuid().replace(/-/g, '');
+    adminTokens.add(token);
+    return json(res, { token, mobile: s.mobile });
+  }
+  if (path === '/api/admin/auth/me' && method === 'GET') {
+    const t = (req.headers['authorization'] || '').replace(/^Bearer\s+/, '');
+    if (!adminTokens.has(t)) return err(res, 'unauthorized', 'Admin session expired.', 401);
+    return json(res, { id: 1, name: 'Demo Admin', mobile: '9999999999' });
+  }
+  if ((path === '/api/admin/auth/logout' || path === '/api/admin/logout') && method === 'POST') {
+    adminTokens.delete((req.headers['authorization'] || '').replace(/^Bearer\s+/, ''));
+    return json(res, { ok: true });
+  }
+
+  // ── Records / redeem ──
+  if (path === '/api/admin/records' && method === 'GET') {
+    const opens = allIssues().map((x) => ({
+      id: Number(`${x.userId}${String(x.dropId).padStart(4, '0')}`), issueId: x.meta?.id || null,
+      userId: x.userId, userName: x.user?.name || 'Guest', userMobile: x.user ? userMobile(x.user) : '',
+      campaignId: x.camp?.id, campaignName: x.camp?.name, dropIndex: x.drop?.drop_index, dropTitle: x.drop?.title,
+      isWin: !!x.meta, isRare: !!x.box.reward?.is_rare, couponTitle: x.box.reward?.title || null, product: x.box.reward?.value || null,
+      image: x.box.reward?.image || null, code: x.box.reward?.code || null,
+      status: x.meta ? walletStatus(x.meta, x.box.reward.expires_at) : 'nowin',
+      waStatus: x.meta ? x.meta.wa_status : null,
+      spunAt: ms(x.box.opened_at), redeemedAt: x.meta ? ms(x.meta.redeemed_at) : null,
+      expiresAt: x.box.reward ? ms(x.box.reward.expires_at) : null,
+    }));
+    return json(res, { opens });
+  }
+  const riMatch = path.match(/^\/api\/admin\/reward-issues\/(\d+)$/);
+  if (riMatch && method === 'PATCH') {
+    const b = await readBody(req);
+    const x = allIssues().find((i) => i.meta && i.meta.id === Number(riMatch[1]));
+    if (x) { x.meta.status = b.status; x.meta.redeemed_at = b.status === 'redeemed' ? new Date().toISOString() : null; }
+    // fall through so the legacy user-detail store is updated too
+    if (!x) {
+      for (const d of Object.values(userDetail)) {
+        const r = (d.reward_issues || []).find((r) => r.id === Number(riMatch[1]));
+        if (r) r.status = b.status;
+      }
+    }
+    return json(res, { ok: true });
+  }
+  if (path === '/api/admin/redeem/lookup' && method === 'GET') {
+    const raw = String(url.searchParams.get('text') || '').trim();
+    if (!raw) return err(res, 'missing_code', 'Enter or scan a coupon code first.', 422);
+    const wins = allIssues().filter((x) => x.meta);
+    const m = raw.match(/(?:DZ1|SPIN1):(\d+):([A-Za-z0-9_-]+)/i);
+    if (m) {
+      const x = wins.find((i) => i.meta.id === Number(m[1]));
+      if (!x) return err(res, 'not_found', 'Coupon not found. Check the code and try again.', 404);
+      if (String(x.box.reward.code).toUpperCase() !== m[2].toUpperCase()) return err(res, 'mismatch', "This QR doesn't match its coupon code.", 422);
+      return json(res, { found: true, coupon: claimShape(x) });
+    }
+    const code = raw.replace(/\s+/g, '').toUpperCase();
+    const matches = wins.filter((x) => String(x.box.reward.code || '').toUpperCase() === code).map(claimShape);
+    if (!matches.length) return err(res, 'not_found', `No coupon found for code ${code}. Check the code and try again.`, 404);
+    if (matches.length > 1) return json(res, { found: true, ambiguous: true, matches });
+    return json(res, { found: true, coupon: matches[0] });
+  }
+  if (path === '/api/admin/redeem/claim' && method === 'POST') {
+    const b = await readBody(req);
+    const x = allIssues().find((i) => i.meta && i.meta.id === Number(b.issueId));
+    if (!x) return err(res, 'not_found', 'Coupon not found.', 404);
+    const st = walletStatus(x.meta, x.box.reward.expires_at);
+    if (st === 'expired') return json(res, { error: 'expired', message: "This coupon has expired and can't be claimed.", coupon: claimShape(x) }, 409);
+    if (st === 'redeemed') return json(res, { error: 'already_redeemed', message: 'This coupon was already redeemed.', coupon: claimShape(x) }, 409);
+    x.meta.status = 'redeemed'; x.meta.redeemed_at = new Date().toISOString();
+    return json(res, { claimed: true, coupon: claimShape(x) });
+  }
+
+  // ── WhatsApp extras ──
+  if (path === '/api/admin/whatsapp/status' && method === 'GET') {
+    const live = whatsappSettings.mode === 'live' && !!whatsappSettings.access_token && !!whatsappSettings.phone_number_id;
+    return json(res, { enabled: !!Number(whatsappSettings.enabled), live, mode: live ? 'live' : 'simulation' });
+  }
+  if (path === '/api/admin/whatsapp/settings') {
+    if (method === 'PUT') whatsappSettings = { ...whatsappSettings, ...(await readBody(req)) };
+    const { access_token, ...rest } = whatsappSettings;
+    return json(res, { ...rest, has_access_token: !!access_token });
+  }
+  if (path === '/api/admin/whatsapp/optouts') {
+    if (method === 'POST') {
+      const m = lastTen((await readBody(req)).mobile);
+      if (m.length !== 10) return err(res, 'bad_mobile', 'Enter a valid 10-digit number.', 422);
+      optOuts.add(m);
+      return json(res, { mobile: m }, 201);
+    }
+    return json(res, { optouts: [...optOuts].map((mobile) => ({ mobile })) });
+  }
+  const ooMatch = path.match(/^\/api\/admin\/whatsapp\/optouts\/(\d+)$/);
+  if (ooMatch && method === 'DELETE') { optOuts.delete(lastTen(ooMatch[1])); return json(res, { removed: true }); }
+  const tplMatch = path.match(/^\/api\/admin\/whatsapp\/templates\/(\d+)$/);
+  if (tplMatch && (method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
+    const id = Number(tplMatch[1]);
+    const idx = whatsappTemplates.findIndex((t) => t.id === id);
+    if (idx === -1) return err(res, 'not_found', 'Template not found', 404);
+    if (method === 'DELETE') {
+      if (whatsappTemplates[idx].name === whatsappSettings.reward_template_name) return err(res, 'in_use', 'This template is used for the box reward.', 409);
+      whatsappTemplates.splice(idx, 1);
+      return json(res, { deleted: true });
+    }
+    whatsappTemplates[idx] = { ...whatsappTemplates[idx], ...(await readBody(req)), id };
+    return json(res, whatsappTemplates[idx]);
+  }
+  if (path === '/api/admin/whatsapp/recipients' && method === 'GET') {
+    return json(res, { segment: url.searchParams.get('segment'), count: recipients(url.searchParams.get('segment') || 'all').length });
+  }
+  if (path === '/api/admin/whatsapp/broadcast' && method === 'POST') {
+    const b = await readBody(req);
+    if (!Number(whatsappSettings.enabled)) return err(res, 'wa_disabled', 'WhatsApp delivery is turned off.', 409);
+    if (!String(b.message || '').trim()) return err(res, 'missing_body', 'Message cannot be empty.', 422);
+    const list = recipients(b.segment || 'all');
+    whatsappMessages.unshift({ id: nextId.message++, template_id: b.template_id || null, template_name: null, body: b.message, audience: b.segment, recipients: list.length, status: 'simulated', sent_by: '9999999999', created_at: new Date().toISOString() });
+    return json(res, { segment: b.segment, total: list.length, sent: 0, simulated: list.length, failed: 0, skipped: 0 }, 201);
+  }
+  if (path === '/api/admin/whatsapp/test' && method === 'POST') {
+    const b = await readBody(req);
+    return json(res, { status: Number(whatsappSettings.enabled) ? 'simulated' : 'disabled', text: `Hey ${b.name || 'there'}! You won Free Coffee at ${brand.name}. Code TEST-1234.` });
+  }
+  if (path === '/api/admin/users' && method === 'GET') {
+    const opened = allIssues();
+    return json(res, { users: users.map((u) => ({ ...u, mobile: userMobile(u), marketing_opt_in: userExtra[u.id]?.marketing_opt_in ?? 0,
+      opens: opened.filter((x) => x.userId === u.id).length })) });
+  }
+  if (path === '/api/campaigns/active' && method === 'GET') {
+    const now = new Date().toISOString().slice(0, 10);
+    const active = campaigns.filter((c) => c.active && c.start_date <= now).sort((a, b) => new Date(b.start_date) - new Date(a.start_date));
+    let prizes = [], rare = [], week = [];
+    if (active[0]) {
+      const cid = active[0].id;
+      const ids = new Set([...(campaignDrops[cid] || []).map((d) => d.reward_id), ...(campaignPool[cid] || []).filter((r) => r.weight > 0).map((r) => r.reward_id)].filter(Boolean));
+      const vs = vouchers.filter((v) => ids.has(v.id) && Number(v.active) && v.type !== 'empty').sort((a, b) => (b.is_rare ? 1 : 0) - (a.is_rare ? 1 : 0));
+      prizes = vs.map((v) => v.title);
+      rare = vs.filter((v) => v.is_rare).map((v) => v.title);
+      const all = campaignDrops[cid] || [];
+      const nowIso = new Date().toISOString();
+      const todayIdx = all.filter((d) => d.open_at <= nowIso).reduce((m, d) => Math.max(m, d.drop_index), 1);
+      const block = Math.floor((todayIdx - 1) / 7);
+      week = all.filter((d) => Math.floor((d.drop_index - 1) / 7) === block).map(({ drop_index, title, open_at, close_at }) => ({ drop_index, title, open_at, close_at }));
+    }
+    return json(res, { campaigns: active, brand, prizes, rare, week });
+  }
 
   // ── Health ──────────────────────────────────────────────────────────────────
   if (path === '/api/health' && method === 'GET') {
@@ -452,16 +878,21 @@ const server = http.createServer(async (req, res) => {
   if (dropsMatch && method === 'GET') {
     if (!requireAuth(req, res)) return;
     const id = Number(dropsMatch[1]);
-    return json(res, { drops: campaignDrops[id] || [] });
+    return json(res, { drops: (campaignDrops[id] || []).map(withReward) });
   }
 
   const bulkDropsMatch = path.match(/^\/api\/admin\/campaigns\/(\d+)\/drops\/bulk$/);
   if (bulkDropsMatch && method === 'POST') {
     if (!requireAuth(req, res)) return;
+    // Mirrors AdminController::bulkDrops — fill/clear the reward on days from..to.
     const cid = Number(bulkDropsMatch[1]);
-    const campaign = campaigns.find((c) => c.id === cid);
-    if (campaign) campaignDrops[cid] = generateDrops(campaign);
-    return json(res, { ok: true, count: (campaignDrops[cid] || []).length });
+    const body = await readBody(req);
+    const from = Number(body.from || 1);
+    const to = Number(body.to || from);
+    const rewardId = body.action === 'clear' || !body.reward_id ? null : Number(body.reward_id);
+    campaignDrops[cid] = (campaignDrops[cid] || []).map((d) =>
+      d.drop_index >= from && d.drop_index <= to ? { ...d, reward_id: rewardId } : d);
+    return json(res, { drops: campaignDrops[cid].map(withReward) });
   }
 
   const dropMatch = path.match(/^\/api\/admin\/drops\/(\d+)$/);
@@ -473,11 +904,7 @@ const server = http.createServer(async (req, res) => {
       const idx = campaignDrops[cid].findIndex((d) => d.id === id);
       if (idx !== -1) {
         campaignDrops[cid][idx] = { ...campaignDrops[cid][idx], ...body };
-        if (body.reward_id) {
-          const v = vouchers.find((v) => v.id === body.reward_id);
-          if (v) { campaignDrops[cid][idx].reward_title = v.title; campaignDrops[cid][idx].reward_type = v.type; campaignDrops[cid][idx].reward_image = v.image || null; }
-        }
-        return json(res, { drop: campaignDrops[cid][idx] });
+        return json(res, withReward(campaignDrops[cid][idx]));
       }
     }
     return err(res, 'not_found', 'Drop not found', 404);
@@ -580,6 +1007,26 @@ const server = http.createServer(async (req, res) => {
         });
       })(),
       redemption_funnel: { issued: 12, redeemed: 3, expired: 1 },
+      ...(() => {
+        const cid = url.searchParams.get('campaign');
+        const entries = Object.entries(dailyVisits).map(([k, hits]) => { const [u, c, d] = k.split(':'); return { u, c, d, hits }; })
+          .filter((e) => !cid || e.c === cid);
+        const days = [...new Set(entries.map((e) => e.d))].sort().reverse();
+        const opens = allIssues();
+        const daily_visits = days.map((d) => {
+          const today = entries.filter((e) => e.d === d);
+          return {
+            day: d, visitors: new Set(today.map((e) => e.u)).size, hits: today.reduce((a, e) => a + e.hits, 0),
+            returning_visitors: today.filter((e) => entries.some((p) => p.u === e.u && p.c === e.c && p.d < d)).length,
+            unique_opens: new Set(opens.filter((o) => o.box.opened_at.slice(0, 10) === d).map((o) => o.userId)).size,
+          };
+        });
+        const perUser = {};
+        for (const e of entries) perUser[`${e.u}:${e.c}`] = (perUser[`${e.u}:${e.c}`] || 0) + 1;
+        const visitors = Object.keys(perUser).length;
+        const repeaters = Object.values(perUser).filter((n) => n > 1).length;
+        return { daily_visits, unique_visitors: visitors, repeat_visitors: repeaters, repeat_visit_rate: visitors ? Math.round(repeaters / visitors * 1000) / 10 : 0 };
+      })(),
     });
   }
 
@@ -683,6 +1130,10 @@ const server = http.createServer(async (req, res) => {
     const campaignId = Number(url.searchParams.get('campaign') || 1);
     const userId = Number(req.headers['x-user-id'] || 0);
     const userBoxes = openedBoxes[userId] || {};
+    if (userId) {
+      const vk = `${userId}:${campaignId}:${new Date().toISOString().slice(0, 10)}`;
+      dailyVisits[vk] = (dailyVisits[vk] || 0) + 1;
+    }
     const now = Date.now();
     const drops = (campaignDrops[campaignId] || []).map((d) => {
       const open  = new Date(d.open_at).getTime();
@@ -720,7 +1171,7 @@ const server = http.createServer(async (req, res) => {
     if (now < open)  return err(res, 'too_early', 'This box is not open yet', 423);
     if (now > close) return err(res, 'missed',    'This drop has closed',     410);
 
-    const v = drop.reward_id ? vouchers.find((v) => v.id === drop.reward_id) : null;
+    const v = drop.reward_id ? vouchers.find((v) => v.id === drop.reward_id) : drawFromPool(drop.campaign_id).voucher;
     let reward = null;
     if (v && v.type !== 'empty') {
       let code = v.shared_code || null;
@@ -729,8 +1180,10 @@ const server = http.createServer(async (req, res) => {
         if (pool.length) { const c = pool[0]; c.used = 1; c.used_at = new Date().toISOString(); code = c.code; }
         else code = null;
       }
-      const expiresAt = v.validity_days ? new Date(Date.now() + v.validity_days * 86400000).toISOString() : null;
-      reward = { title: v.title, type: v.type, value: v.value, image: v.image || null, code, expires_at: expiresAt };
+      const expiresAt = v.validity_hours ? new Date(Date.now() + v.validity_hours * 3600000).toISOString()
+        : v.validity_days ? new Date(Date.now() + v.validity_days * 86400000).toISOString() : null;
+      if (v.stock != null) v.stock = Math.max(0, v.stock - 1);
+      reward = { title: v.title, type: v.type, value: v.value, image: v.image || null, code, expires_at: expiresAt, is_rare: !!v.is_rare };
     }
 
     const openedAt = new Date().toISOString();
@@ -753,6 +1206,12 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (reward) {
+      const meta = issueFor(userId, dropId);
+      const notify = whatsappSettings.reward_notify || 'rare';
+      meta.wa_status = (notify === 'all' || (notify === 'rare' && reward.is_rare)) && Number(whatsappSettings.enabled) ? 'simulated' : 'skipped';
+      reward.issue_id = meta.id; reward.wa_status = meta.wa_status;
+    }
     return json(res, { status: 'opened', box_id: dropId, opened_at: openedAt, reward });
   }
 
@@ -793,6 +1252,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`DropZone mock API running at http://localhost:${PORT}`);
-  console.log('Admin login: any email + password "password" (or "dropzone123")');
+  console.log('Admin login: any 10-digit mobile — the OTP is shown on screen (demo mode).');
   console.log('Press Ctrl+C to stop.');
 });

@@ -5,6 +5,8 @@ use DropZone\Auth;
 use DropZone\Database;
 use DropZone\DropEngine;
 use DropZone\Helpers;
+use DropZone\Otp;
+use DropZone\WhatsApp;
 use DropZone\Response;
 use DropZone\ApiException;
 
@@ -19,13 +21,64 @@ final class PublicController
     public function activeCampaigns(): void
     {
         $pdo = Database::pdo();
-        $brand = $pdo->query('SELECT * FROM brand_profile WHERE id = 1')->fetch();
-        unset($brand['created_at'], $brand['updated_at']);
+        $brand = self::brand();
         $campaigns = $pdo->query(
             'SELECT id, name, description, type, start_date, end_date, grace_hours, timezone
              FROM campaigns WHERE active = 1 ORDER BY start_date DESC'
         )->fetchAll();
-        Response::json(['brand' => $brand, 'campaigns' => $campaigns]);
+        // Prize names that can drop in the live campaign (the hero reel teases
+        // them). Which day holds which prize stays secret.
+        $prizes = [];
+        $rare = [];
+        $week = [];
+        if ($campaigns) {
+            $cid = (int)$campaigns[0]['id'];
+            $stmt = $pdo->prepare(
+                "SELECT v.title, MAX(v.is_rare) AS is_rare FROM vouchers v
+                 WHERE v.active = 1 AND v.type <> 'empty' AND (
+                   v.id IN (SELECT reward_id FROM drops WHERE campaign_id = ? AND reward_id IS NOT NULL)
+                   OR v.id IN (SELECT reward_id FROM campaign_pool WHERE campaign_id = ? AND reward_id IS NOT NULL AND weight > 0))
+                 GROUP BY v.title ORDER BY MAX(v.is_rare) DESC, v.title LIMIT 12"
+            );
+            $stmt->execute([$cid, $cid]);
+            foreach ($stmt->fetchAll() as $r) {
+                $prizes[] = $r['title'];
+                if ((int)$r['is_rare']) $rare[] = $r['title'];
+            }
+            $week = self::weekDrops($cid);
+        }
+        Response::json(['brand' => $brand, 'campaigns' => $campaigns, 'prizes' => $prizes, 'rare' => $rare, 'week' => $week]);
+    }
+
+    /**
+     * The 7-day block (counted from the activation date) that contains today —
+     * public, dates only, so the calendar can show before sign-in.
+     */
+    private static function weekDrops(int $campaignId): array
+    {
+        $stmt = Database::pdo()->prepare(
+            'SELECT drop_index, title, open_at, close_at FROM drops WHERE campaign_id = ? ORDER BY drop_index'
+        );
+        $stmt->execute([$campaignId]);
+        $all = $stmt->fetchAll();
+        if (!$all) return [];
+        $now = gmdate('Y-m-d H:i:s');
+        $todayIdx = 1;
+        foreach ($all as $d) {
+            if ($d['open_at'] <= $now) $todayIdx = (int)$d['drop_index'];
+        }
+        $block = intdiv($todayIdx - 1, 7);
+        return array_values(array_filter($all, fn($d) => intdiv((int)$d['drop_index'] - 1, 7) === $block));
+    }
+
+    /** Brand row with festivals decoded — shared with the admin brand endpoint. */
+    public static function brand(): array
+    {
+        $brand = Database::pdo()->query('SELECT * FROM brand_profile WHERE id = 1')->fetch() ?: [];
+        unset($brand['created_at'], $brand['updated_at']);
+        $f = isset($brand['festivals']) ? json_decode((string)$brand['festivals'], true) : null;
+        $brand['festivals'] = is_array($f) ? $f : [];
+        return $brand;
     }
 
     public function enroll(): void
@@ -78,15 +131,22 @@ final class PublicController
         $e = $pdo->prepare('SELECT * FROM enrollments WHERE user_id = ? AND campaign_id = ?');
         $e->execute([$user['id'], $campaignId]);
         $enroll = $e->fetch();
+        // An OTP-verified customer joins any live campaign automatically.
+        if (!$enroll && !empty($_SERVER['HTTP_X_USER_TOKEN'])) {
+            CustomerAuthController::enroll((int)$user['id'], $campaignId);
+            $e->execute([$user['id'], $campaignId]);
+            $enroll = $e->fetch();
+        }
         if (!$enroll) throw new ApiException('not_enrolled', 'Not enrolled in this campaign', 403);
 
         // Refresh derived box states before returning.
         DropEngine::syncBoxes((int)$enroll['id']);
+        self::recordVisit((int)$user['id'], $campaignId);
 
         $stmt = $pdo->prepare(
             'SELECT d.id AS drop_id, d.drop_index, d.title, d.image, d.open_at, d.close_at,
                     b.status, b.opened_at,
-                    ri.code, ri.expires_at, ri.status AS reward_status,
+                    ri.code, ri.expires_at, ri.status AS reward_status, ri.is_rare AS reward_is_rare,
                     v.title AS reward_title, v.type AS reward_type, v.value AS reward_value, v.image AS reward_image
              FROM drops d
              LEFT JOIN boxes b ON b.drop_id = d.id AND b.enrollment_id = ?
@@ -101,7 +161,7 @@ final class PublicController
         foreach ($drops as &$d) {
             if ($d['status'] !== 'opened') {
                 $d['reward_title'] = $d['reward_type'] = $d['reward_value'] = $d['reward_image'] = null;
-                $d['code'] = $d['expires_at'] = $d['reward_status'] = null;
+                $d['code'] = $d['expires_at'] = $d['reward_status'] = $d['reward_is_rare'] = null;
             }
             $d['status'] = $d['status'] ?? 'locked';
         }
@@ -121,6 +181,32 @@ final class PublicController
         $user = Auth::requireParticipant(Helpers::body());
         $dropId = (int)$a['dropId'];
         $payload = DropEngine::openBox($user, $dropId, Helpers::idempotencyKey());
+
+        // Fresh reward → send the code over WhatsApp (outside the DB transaction).
+        $reward = $payload['reward'] ?? null;
+        if (($payload['status'] ?? '') === 'opened' && $reward && !empty($reward['issue_id'])) {
+            $mobile = Otp::normalizeMobile($user['mobile'] ?? $user['identifier']);
+            $status = 'skipped';
+            // Which rewards go out on WhatsApp: all | rare (Rare Drops only) | off.
+            $notify = WhatsApp::settings()['reward_notify'] ?? 'rare';
+            $wanted = $notify === 'all' || ($notify === 'rare' && !empty($reward['is_rare']));
+            if ($wanted && strlen($mobile) === 10) {
+                $pdo = Database::pdo();
+                $days = '';
+                if (!empty($reward['expires_at'])) {
+                    $days = (string)max(1, (int)ceil((strtotime($reward['expires_at']) - time()) / 86400));
+                }
+                $res = WhatsApp::sendReward($mobile, [
+                    'name' => $user['name'] ?: 'there',
+                    'business' => $pdo->query('SELECT name FROM brand_profile WHERE id = 1')->fetchColumn() ?: 'our store',
+                    'prize' => $reward['title'], 'code' => $reward['code'] ?? '', 'days' => $days,
+                ]);
+                $status = $res['status'];
+            }
+            Database::pdo()->prepare('UPDATE reward_issues SET wa_status = ?, wa_sent_at = UTC_TIMESTAMP() WHERE id = ?')
+                ->execute([$status, $reward['issue_id']]);
+            $payload['reward']['wa_status'] = $status;
+        }
         Response::json($payload);
     }
 
@@ -158,7 +244,7 @@ final class PublicController
             ($issue['expires_at'] && new \DateTimeImmutable($issue['expires_at']) < new \DateTimeImmutable())) {
             throw new ApiException('expired', 'This reward has expired', 410);
         }
-        $pdo->prepare('UPDATE reward_issues SET status = "redeemed", redeemed_at = NOW() WHERE id = ?')->execute([$id]);
+        $pdo->prepare('UPDATE reward_issues SET status = "redeemed", redeemed_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$id]);
         Response::json(['ok' => true, 'status' => 'redeemed']);
     }
 
@@ -184,7 +270,7 @@ final class PublicController
         $text = strtoupper(trim(self::extractText($b)));
         $from = self::extractFrom($b);
         if ($from && in_array($text, ['STOP', 'UNSUBSCRIBE'], true)) {
-            $pdo->prepare('INSERT IGNORE INTO whatsapp_optouts (identifier) VALUES (?)')->execute([$from]);
+            $pdo->prepare('INSERT IGNORE INTO whatsapp_optouts (identifier) VALUES (?)')->execute([Otp::normalizeMobile($from)]);
         }
         Response::json(['ok' => true]);
     }
@@ -197,5 +283,22 @@ final class PublicController
     private static function extractFrom(array $b): ?string
     {
         return $b['entry'][0]['changes'][0]['value']['messages'][0]['from'] ?? null;
+    }
+
+    /** One row per user per campaign per local day — powers unique vs. repeat visit stats. */
+    private static function recordVisit(int $userId, int $campaignId): void
+    {
+        try {
+            $c = DropEngine::campaign($campaignId);
+            $tz = new \DateTimeZone(($c['timezone'] ?? '') ?: 'UTC');
+            $day = (new \DateTimeImmutable('now', $tz))->format('Y-m-d');
+            Database::pdo()->prepare(
+                'INSERT INTO daily_visits (user_id, campaign_id, visit_date, hits, first_at, last_at)
+                 VALUES (?,?,?,1,UTC_TIMESTAMP(),UTC_TIMESTAMP())
+                 ON DUPLICATE KEY UPDATE hits = hits + 1, last_at = UTC_TIMESTAMP()'
+            )->execute([$userId, $campaignId, $day]);
+        } catch (\Throwable $e) {
+            error_log('[dropzone] visit tracking failed: ' . $e->getMessage());
+        }
     }
 }

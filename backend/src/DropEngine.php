@@ -290,10 +290,16 @@ final class DropEngine
     {
         $rewardId = $drop['reward_id'] ? (int)$drop['reward_id'] : null;
         $voucher = null;
+        $drawn = false;
         if ($rewardId) {
+            // A reward fixed on this day in the Drop Calendar overrides the pool.
             $stmt = $pdo->prepare('SELECT * FROM vouchers WHERE id = ? AND active = 1 FOR UPDATE');
             $stmt->execute([$rewardId]);
             $voucher = $stmt->fetch() ?: null;
+        } else {
+            // Otherwise draw from the campaign's probability-weighted pool —
+            // server-side, so the result can't be influenced from the browser.
+            [$voucher, $drawn] = self::drawFromPool($pdo, (int)$drop['campaign_id']);
         }
 
         // Empty box (no reward assigned, inactive, exhausted, or type=empty).
@@ -303,7 +309,7 @@ final class DropEngine
         }
 
         if ($isEmpty) {
-            self::logEvent($pdo, $box['id'], 'reveal', ['result' => 'empty']);
+            self::logEvent($pdo, $box['id'], 'reveal', ['result' => 'empty', 'source' => $drawn ? 'pool' : 'fixed']);
             return ['reward' => null, 'issue_id' => null];
         }
 
@@ -330,18 +336,25 @@ final class DropEngine
                 ->execute([$voucher['id']]);
         }
 
+        // Expiry: hours (spec V1, e.g. "redeem by end of day") win over days.
         $expiresAt = null;
-        if ($voucher['validity_days'] !== null) {
+        if (!empty($voucher['validity_hours'])) {
+            $expiresAt = $now->modify('+' . (int)$voucher['validity_hours'] . ' hours')->format('Y-m-d H:i:s');
+        } elseif ($voucher['validity_days'] !== null) {
             $expiresAt = $now->modify('+' . (int)$voucher['validity_days'] . ' days')->format('Y-m-d H:i:s');
         }
+        $isRare = (int)($voucher['is_rare'] ?? 0);
 
         $pdo->prepare(
-            'INSERT INTO reward_issues (box_id, user_id, reward_id, code, status, issued_at, expires_at)
-             VALUES (?,?,?,?, "issued", ?, ?)'
-        )->execute([$box['id'], $user['id'], $voucher['id'], $code, $now->format('Y-m-d H:i:s'), $expiresAt]);
+            'INSERT INTO reward_issues (box_id, user_id, reward_id, code, status, issued_at, expires_at, is_rare)
+             VALUES (?,?,?,?, "issued", ?, ?, ?)'
+        )->execute([$box['id'], $user['id'], $voucher['id'], $code, $now->format('Y-m-d H:i:s'), $expiresAt, $isRare]);
         $issueId = (int)$pdo->lastInsertId();
 
-        self::logEvent($pdo, $box['id'], 'reveal', ['result' => 'reward', 'voucher_id' => (int)$voucher['id']]);
+        self::logEvent($pdo, $box['id'], 'reveal', [
+            'result' => 'reward', 'voucher_id' => (int)$voucher['id'],
+            'source' => $drawn ? 'pool' : 'fixed', 'rare' => (bool)$isRare,
+        ]);
         self::logEvent($pdo, $box['id'], 'issue', ['issue_id' => $issueId, 'code' => $code]);
 
         return [
@@ -351,21 +364,67 @@ final class DropEngine
                 'title'       => $voucher['title'],
                 'type'        => $voucher['type'],
                 'value'       => $voucher['value'],
+                'description' => $voucher['description'],
                 'image'       => $voucher['image'],
                 'code'        => $code,
                 'expires_at'  => $expiresAt,
+                'is_rare'     => (bool)$isRare,
             ],
         ];
     }
 
     /** Build the client-facing reveal payload from a box row. */
+    /**
+     * Weighted random draw from the campaign pool. Rows whose voucher is
+     * inactive or out of stock drop out, and the remaining weights are
+     * renormalised. Returns [voucher|null, drawnFromPool]. A pool with no rows
+     * keeps the legacy behaviour: an unassigned day is an empty box.
+     */
+    public static function drawFromPool(PDO $pdo, int $campaignId): array
+    {
+        $stmt = $pdo->prepare(
+            'SELECT p.reward_id, p.weight, v.*
+             FROM campaign_pool p LEFT JOIN vouchers v ON v.id = p.reward_id
+             WHERE p.campaign_id = ? AND p.weight > 0 ORDER BY p.position, p.id'
+        );
+        $stmt->execute([$campaignId]);
+        $rows = $stmt->fetchAll();
+        if (!$rows) return [null, false];
+
+        $candidates = [];
+        $total = 0.0;
+        foreach ($rows as $r) {
+            $isNone = $r['reward_id'] === null;
+            if (!$isNone) {
+                if (!(int)$r['active']) continue;
+                if ($r['stock'] !== null && (int)$r['stock'] <= 0) continue;
+            }
+            $w = (float)$r['weight'];
+            $total += $w;
+            $candidates[] = [$total, $isNone ? null : (int)$r['reward_id']];
+        }
+        if ($total <= 0) return [null, true];
+
+        // random_int gives a uniform pick over 1..1,000,000 weight-units.
+        $pick = random_int(1, 1_000_000) / 1_000_000 * $total;
+        $chosen = null;
+        foreach ($candidates as [$upto, $rid]) {
+            if ($pick <= $upto) { $chosen = $rid; break; }
+        }
+        if ($chosen === null) return [null, true];
+
+        $v = $pdo->prepare('SELECT * FROM vouchers WHERE id = ? FOR UPDATE');
+        $v->execute([$chosen]);
+        return [$v->fetch() ?: null, true];
+    }
+
     private static function revealPayload(PDO $pdo, array $box, string $status): array
     {
         $reward = null;
         if ($box['reward_issue_id']) {
             $stmt = $pdo->prepare(
-                'SELECT ri.id AS issue_id, ri.code, ri.status, ri.expires_at,
-                        v.title, v.type, v.value, v.image
+                'SELECT ri.id AS issue_id, ri.code, ri.status, ri.expires_at, ri.is_rare,
+                        v.title, v.type, v.value, v.description, v.image
                  FROM reward_issues ri JOIN vouchers v ON v.id = ri.reward_id
                  WHERE ri.id = ? LIMIT 1'
             );

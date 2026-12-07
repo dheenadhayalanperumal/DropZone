@@ -53,10 +53,21 @@ final class Auth
         }
     }
 
-    /** Resolve the public participant from X-User-Id, X-User-Identifier, or body. */
+    /**
+     * Resolve the public participant. Preferred: the OTP-verified device token
+     * (X-User-Token). Legacy fallbacks: X-User-Id, X-User-Identifier, or body.
+     */
     public static function participant(array $body = []): ?array
     {
         $pdo = Database::pdo();
+        $token = $_SERVER['HTTP_X_USER_TOKEN'] ?? null;
+        if ($token) {
+            $stmt = $pdo->prepare('SELECT * FROM users WHERE token = ? LIMIT 1');
+            $stmt->execute([$token]);
+            $u = $stmt->fetch();
+            if ($u) return $u;
+            throw new ApiException('session_expired', 'Session expired. Please sign in again.', 401);
+        }
         $id = $_SERVER['HTTP_X_USER_ID'] ?? ($body['user_id'] ?? null);
         if ($id) {
             $stmt = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');

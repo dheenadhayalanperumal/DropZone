@@ -88,8 +88,15 @@ function CampaignList() {
 
   return (
     <div>
-      <h1>Campaigns</h1>
-      <button className="btn" onClick={handleCreate}>Create Campaign</button>
+      <div className="toolbar">
+        <div>
+          <h1 className="page-title">Campaigns</h1>
+          <p className="page-sub" style={{ margin: 0 }}>Each campaign is a run of dated drops — daily, weekly or monthly.</p>
+        </div>
+        <div className="spacer" />
+        <button className="btn" onClick={handleCreate}>+ New campaign</button>
+      </div>
+      <div className="card">
       <table className="table">
         <thead>
           <tr>
@@ -110,15 +117,17 @@ function CampaignList() {
               <td>{campaign.description}</td>
               <td>{new Date(campaign.start_date).toLocaleDateString()}</td>
               <td>{campaign.end_date ? new Date(campaign.end_date).toLocaleDateString() : ''}</td>
-              <td>{campaign.active ? 'Yes' : 'No'}</td>
+              <td>{campaign.active ? <span className="chip green">active</span> : <span className="chip">off</span>}</td>
               <td>
-                <button className="btn btn-sm" onClick={() => handleEdit(campaign.id)}>Edit</button>
+                <button className="btn sm ghost" onClick={() => handleEdit(campaign.id)}>Edit</button>
                 <button className="btn btn-sm btn-danger" onClick={() => handleDelete(campaign.id)}>Delete</button>
               </td>
             </tr>
           ))}
+          {!campaigns.length && <tr><td colSpan={7} className="muted">No campaigns yet.</td></tr>}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }
@@ -130,6 +139,8 @@ function CampaignCreate() {
     start_date: '',
     end_date: '',
     type: 'daily',
+    // Boxes reset at midnight in this timezone (spec 7.2).
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     active: 1,
   });
   const [loading, setLoading] = useState(false);
@@ -153,7 +164,8 @@ function CampaignCreate() {
 
   return (
     <div>
-      <h1>Create Campaign</h1>
+      <h1 className="page-title">New campaign</h1>
+      <p className="page-sub">Drops are generated automatically from the cadence and dates.</p>
       <div className="card">
         <label className="field"><span>Name</span><input value={campaign.name} onChange={(e) => set('name', e.target.value)} /></label>
         <label className="field"><span>Description</span><textarea value={campaign.description} onChange={(e) => set('description', e.target.value)} /></label>

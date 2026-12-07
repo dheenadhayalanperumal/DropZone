@@ -1,5 +1,5 @@
-import AdminShell from '@/components/AdminShell';
+import AdminLayout from '@/components/admin/AdminLayout';
 
-export default function AdminLayout({ children }: { children: React.ReactNode }) {
-  return <AdminShell>{children}</AdminShell>;
+export default function Layout({ children }: { children: React.ReactNode }) {
+  return <AdminLayout>{children}</AdminLayout>;
 }

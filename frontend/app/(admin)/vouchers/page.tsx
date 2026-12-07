@@ -5,11 +5,18 @@ import { api, API_BASE } from '@/lib/api';
 type Voucher = {
   id: number; title: string; description?: string; image?: string | null;
   type: string; value?: string; code_mode: string; shared_code?: string;
-  stock?: number | null; validity_days?: number | null;
-  active: number; issued: number; redeemed: number; expired: number;
+  stock?: number | null; validity_days?: number | null; validity_hours?: number | null;
+  active: number; is_rare?: number; issued: number; redeemed: number; expired: number;
 };
 
-const TYPES = ['coupon', 'points', 'badge', 'custom', 'empty'];
+// Reward types (spec 7.2) → labels shown to the admin.
+const TYPES: [string, string][] = [
+  ['coupon', 'Discount code'], ['free_item', 'Free item'], ['points', 'Bonus points'],
+  ['cashback', 'Cashback'], ['badge', 'Badge'], ['custom', 'Custom'], ['empty', 'No reward (empty box)'],
+];
+const typeLabel = (t: string) => (TYPES.find(([k]) => k === t) || [t, t])[1];
+const expiryLabel = (v: Voucher) =>
+  v.validity_hours ? `${v.validity_hours}h` : v.validity_days ? `${v.validity_days}d` : '—';
 
 export default function VouchersPage() {
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
@@ -45,7 +52,7 @@ export default function VouchersPage() {
         <table>
           <thead>
             <tr>
-              <th>Reward</th><th>Type</th><th>Value</th><th>Stock</th>
+              <th>Reward</th><th>Type</th><th>Value</th><th>Expires</th><th>Stock</th>
               <th>Issued</th><th>Redeemed</th><th>Status</th><th></th>
             </tr>
           </thead>
@@ -59,13 +66,14 @@ export default function VouchersPage() {
                       : <div style={{ width: 36, height: 36, borderRadius: 8, background: 'var(--surface-2)', border: '1px solid var(--border)', display: 'grid', placeItems: 'center', fontSize: 16, flexShrink: 0 }}>🎁</div>
                     }
                     <div>
-                      <strong>{v.title}</strong>
+                      <strong>{v.title}</strong>{Number(v.is_rare) ? <span className="chip amber" style={{ marginLeft: 8 }}>🔥 Rare drop</span> : null}
                       <div className="muted" style={{ fontSize: 12 }}>{v.description}</div>
                     </div>
                   </div>
                 </td>
-                <td><span className="chip purple">{v.type}</span></td>
+                <td><span className="chip purple">{typeLabel(v.type)}</span></td>
                 <td>{v.value || '—'}</td>
+                <td className="muted">{expiryLabel(v)}</td>
                 <td>{v.stock === null || v.stock === undefined ? '∞' : v.stock}</td>
                 <td>{v.issued}</td>
                 <td>{v.redeemed}</td>
@@ -75,7 +83,7 @@ export default function VouchersPage() {
                 </td>
               </tr>
             ))}
-            {!vouchers.length && <tr><td colSpan={8} className="muted">No vouchers yet.</td></tr>}
+            {!vouchers.length && <tr><td colSpan={9} className="muted">No vouchers yet.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -102,11 +110,11 @@ export default function VouchersPage() {
 type FormState = {
   title: string; description: string; image: string;
   type: string; value: string; code_mode: string; shared_code: string;
-  stock: string; validity_days: string; active: number; codes: string;
+  stock: string; validity_days: string; validity_hours: string; active: number; is_rare: number; codes: string;
 };
 
 function blankForm(): FormState {
-  return { title: '', description: '', image: '', type: 'coupon', value: '', code_mode: 'shared', shared_code: '', stock: '', validity_days: '30', active: 1, codes: '' };
+  return { title: '', description: '', image: '', type: 'coupon', value: '', code_mode: 'shared', shared_code: '', stock: '', validity_days: '', validity_hours: '24', active: 1, is_rare: 0, codes: '' };
 }
 
 function voucherToForm(v: Voucher): FormState {
@@ -120,7 +128,9 @@ function voucherToForm(v: Voucher): FormState {
     shared_code:  v.shared_code || '',
     stock:        v.stock === null || v.stock === undefined ? '' : String(v.stock),
     validity_days:v.validity_days === null || v.validity_days === undefined ? '' : String(v.validity_days),
+    validity_hours:v.validity_hours === null || v.validity_hours === undefined ? '' : String(v.validity_hours),
     active:       v.active,
+    is_rare:      Number(v.is_rare) ? 1 : 0,
     codes:        '',
   };
 }
@@ -164,6 +174,7 @@ function VoucherForm({ initial, onClose, onSaved }: {
       ...f,
       stock:        f.stock === '' ? null : Number(f.stock),
       validity_days:f.validity_days === '' ? null : Number(f.validity_days),
+      validity_hours:f.validity_hours === '' ? null : Number(f.validity_hours),
       image:        f.image || null,
       codes:        f.code_mode === 'unique' && f.codes ? f.codes.split(/\s+/).filter(Boolean) : undefined,
     };
@@ -178,7 +189,9 @@ function VoucherForm({ initial, onClose, onSaved }: {
           type: f.type, value: f.value, code_mode: f.code_mode, shared_code: f.shared_code,
           stock: f.stock === '' ? null : Number(f.stock),
           validity_days: f.validity_days === '' ? null : Number(f.validity_days),
+          validity_hours: f.validity_hours === '' ? null : Number(f.validity_hours),
           active: f.active,
+          is_rare: f.is_rare,
         });
       } else {
         await api('/api/admin/vouchers', { method: 'POST', admin: true, body: JSON.stringify(payload) });
@@ -221,7 +234,7 @@ function VoucherForm({ initial, onClose, onSaved }: {
         <div className="grid-2">
           <label className="field"><span>Type</span>
             <select value={f.type} onChange={(e) => set('type', e.target.value)}>
-              {TYPES.map((t) => <option key={t}>{t}</option>)}
+              {TYPES.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
             </select>
           </label>
           <label className="field"><span>Value label</span>
@@ -245,14 +258,21 @@ function VoucherForm({ initial, onClose, onSaved }: {
           <label className="field"><span>Stock (blank = unlimited)</span>
             <input value={f.stock} onChange={(e) => set('stock', e.target.value)} type="number" min={0} />
           </label>
-          <label className="field"><span>Validity (days)</span>
-            <input value={f.validity_days} onChange={(e) => set('validity_days', e.target.value)} type="number" min={1} />
+          <label className="field"><span>Expires after (hours)</span>
+            <input value={f.validity_hours} onChange={(e) => set('validity_hours', e.target.value)} type="number" min={1} placeholder="e.g. 24 = redeem within a day" />
           </label>
         </div>
+        <label className="field"><span>…or expires after (days) — used when hours is blank</span>
+          <input value={f.validity_days} onChange={(e) => set('validity_days', e.target.value)} type="number" min={1} placeholder="blank = never expires" />
+        </label>
 
         <label className="field" style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 }}>
           <input type="checkbox" checked={!!f.active} onChange={(e) => set('active', e.target.checked ? 1 : 0)} style={{ width: 'auto' }} />
           <span style={{ fontSize: 13, color: 'var(--muted)', margin: 0 }}>Active (visible in campaigns)</span>
+        </label>
+        <label className="field" style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+          <input type="checkbox" checked={!!f.is_rare} onChange={(e) => set('is_rare', e.target.checked ? 1 : 0)} style={{ width: 'auto' }} />
+          <span style={{ fontSize: 13, color: 'var(--muted)', margin: 0 }}>Rare Drop 🔥 — shown with a special badge + celebration, and can trigger a WhatsApp</span>
         </label>
 
         {err && <div className="err">{err}</div>}

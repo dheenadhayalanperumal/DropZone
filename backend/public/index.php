@@ -11,6 +11,8 @@ use DropZone\Response;
 use DropZone\ApiException;
 use DropZone\Auth;
 use DropZone\Controllers\AdminController;
+use DropZone\Controllers\AdminAuthController;
+use DropZone\Controllers\CustomerAuthController;
 use DropZone\Controllers\PublicController;
 
 // --- PSR-4-ish autoload (no composer) ---
@@ -38,7 +40,7 @@ if ($origin && in_array($origin, $cfg['cors_origins'], true)) {
     header('Vary: Origin');
 }
 header('Access-Control-Allow-Methods: GET,POST,PUT,PATCH,DELETE,OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type,Authorization,X-User-Id,X-User-Identifier,Idempotency-Key');
+header('Access-Control-Allow-Headers: Content-Type,Authorization,X-User-Id,X-User-Identifier,X-User-Token,Idempotency-Key');
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
     http_response_code(204);
     exit;
@@ -47,11 +49,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
 $router = new Router();
 $admin = new AdminController();
 $public = new PublicController();
+$customer = new CustomerAuthController();
+$adminAuth = new AdminAuthController();
 
 // ===================== Public / customer API =====================
 $router->get('/api/health', [$public, 'health']);
 $router->get('/api/campaigns/active', [$public, 'activeCampaigns']);
 $router->post('/api/enroll', [$public, 'enroll']);
+// Customer OTP sign-in (lead → OTP → device token)
+$router->get('/api/lead/check', [$customer, 'check']);
+$router->post('/api/lead', [$customer, 'lead']);
+$router->post('/api/resend', [$customer, 'resend']);
+$router->post('/api/verify', [$customer, 'verify']);
+$router->get('/api/me', [$customer, 'me']);
+$router->post('/api/me/logout', [$customer, 'logout']);
+$router->get('/api/me/coupons', [$customer, 'coupons']);
 $router->get('/api/me/calendar', [$public, 'calendar']);
 $router->post('/api/boxes/:dropId/open', [$public, 'open']);
 $router->get('/api/me/rewards', [$public, 'rewards']);
@@ -60,8 +72,13 @@ $router->get('/api/whatsapp/webhook', [$public, 'whatsappWebhook']);
 $router->post('/api/whatsapp/webhook', [$public, 'whatsappWebhook']);
 
 // ===================== Admin API (Bearer) =====================
-$router->post('/api/admin/login', [$admin, 'login']);
-$router->post('/api/admin/logout', [$admin, 'logout']);
+// Admin sign-in by mobile OTP (replaces the old email/password login).
+$router->post('/api/admin/auth/request', [$adminAuth, 'request']);
+$router->post('/api/admin/auth/resend', [$adminAuth, 'resend']);
+$router->post('/api/admin/auth/verify', [$adminAuth, 'verify']);
+$router->get('/api/admin/auth/me', [$adminAuth, 'me']);
+$router->post('/api/admin/auth/logout', [$adminAuth, 'logout']);
+$router->post('/api/admin/logout', [$adminAuth, 'logout']);
 
 $router->get('/api/admin/brand', [$admin, 'getBrand']);
 $router->put('/api/admin/brand', [$admin, 'updateBrand']);
@@ -80,11 +97,20 @@ $router->delete('/api/admin/campaigns/:id', [$admin, 'deleteCampaign']);
 $router->get('/api/admin/campaigns/:id/drops', [$admin, 'listDrops']);
 $router->post('/api/admin/campaigns/:id/drops/bulk', [$admin, 'bulkDrops']);
 $router->put('/api/admin/drops/:id', [$admin, 'updateDrop']);
+$router->get('/api/admin/campaigns/:id/pool', [$admin, 'getPool']);
+$router->put('/api/admin/campaigns/:id/pool', [$admin, 'savePool']);
+$router->get('/api/admin/campaigns/:id/reward-stats', [$admin, 'rewardStats']);
 
 $router->get('/api/admin/users', [$admin, 'listUsers']);
 $router->get('/api/admin/users/:id', [$admin, 'getUser']);
 $router->post('/api/admin/users/:id/adjust-box', [$admin, 'adjustBox']);
 $router->patch('/api/admin/reward-issues/:id', [$admin, 'patchRewardIssue']);
+$router->get('/api/admin/records', [$admin, 'records']);
+
+// Counter redemption (QR scan / manual code)
+$router->get('/api/admin/redeem/lookup', [$admin, 'redeemLookup']);
+$router->post('/api/admin/redeem/lookup', [$admin, 'redeemLookup']);
+$router->post('/api/admin/redeem/claim', [$admin, 'redeemClaim']);
 
 $router->get('/api/admin/stats', [$admin, 'stats']);
 $router->get('/api/admin/analytics', [$admin, 'analytics']);
@@ -96,6 +122,13 @@ $router->get('/api/admin/whatsapp/status', [$admin, 'whatsappStatus']);
 $router->get('/api/admin/whatsapp/templates', [$admin, 'whatsappTemplates']);
 $router->post('/api/admin/whatsapp/templates', [$admin, 'whatsappTemplates']);
 $router->patch('/api/admin/whatsapp/templates/:id', [$admin, 'updateTemplate']);
+$router->put('/api/admin/whatsapp/templates/:id', [$admin, 'updateTemplate']);
+$router->delete('/api/admin/whatsapp/templates/:id', [$admin, 'deleteTemplate']);
+$router->get('/api/admin/whatsapp/optouts', [$admin, 'listOptOuts']);
+$router->post('/api/admin/whatsapp/optouts', [$admin, 'addOptOut']);
+$router->delete('/api/admin/whatsapp/optouts/:mobile', [$admin, 'removeOptOut']);
+$router->get('/api/admin/whatsapp/recipients', [$admin, 'whatsappRecipients']);
+$router->post('/api/admin/whatsapp/test', [$admin, 'whatsappTest']);
 $router->post('/api/admin/whatsapp/broadcast', [$admin, 'whatsappBroadcast']);
 $router->get('/api/admin/whatsapp/messages', [$admin, 'whatsappMessages']);
 

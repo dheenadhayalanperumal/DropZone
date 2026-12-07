@@ -29,14 +29,20 @@ cp config/config.example.php config/config.php      # then edit DB creds
 # create the database first, e.g.:
 mysql -uroot -e "CREATE DATABASE dropzone CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
 
-php cron/migrate.php     # apply all migrations
+php cron/migrate.php     # apply all migrations (009 adds OTP, festivals, WhatsApp status)
 php cron/seed.php        # demo admin + campaign + vouchers + users
 
 # run the API
 php -S localhost:8080 -t public
 ```
 
-Demo admin login: **admin@dropzone.test / dropzone123**
+Admin sign-in is by **mobile OTP**. Seeded admin mobile: **9999999999**. While
+`admin_mobiles` in `config.php` is empty, any 10-digit number can request a code
+(open demo mode), and the code is shown on screen (`expose_dev_otp`). Set both
+before going live.
+
+No PHP locally? `node backend/mock-server.js` runs an in-memory mock API on :8080
+with every endpoint, including a demo campaign whose box is openable today.
 
 Schedule the drop-closing cron (marks elapsed boxes `missed`):
 ```
@@ -52,8 +58,28 @@ npm install
 npm run dev                    # http://localhost:3000
 ```
 
-- **Admin panel:** http://localhost:3000/login → Branding · Dashboard · Vouchers · Drop Calendar · Analytics
-- **Customer experience:** http://localhost:3000/play → enroll, open boxes, collect rewards
+- **Admin panel:** http://localhost:3000/dashboard → mobile OTP sign-in, then Dashboard · Branding (incl.
+  festival skins) · Campaigns · Calendar · Vouchers · Redeem (QR scan / code) · Users · WhatsApp · Templates ·
+  Promotions · Analytics
+- **Customer experience:** http://localhost:3000/ → mobile + OTP, open today's box (sound, haptics,
+  confetti/fireworks reveal), coupon wallet with QR codes for counter redemption
+
+## Daily mystery box (spec V1)
+
+- **Reward pool:** each campaign has a probability-weighted pool, e.g. Free Meal 2%, 20% Off 15%,
+  50 Points 30%, No reward 30%. It's edited in Admin → Calendar → *Daily reward pool*. The draw happens
+  server-side when a box opens (`DropEngine::drawFromPool`). A reward fixed on a specific day in the
+  calendar overrides the pool; unassigned days draw from it. With no pool, unassigned days are empty boxes.
+- **Rare Drop 🔥:** a flag on a voucher. It gets a special reveal badge, fireworks and a wallet marker,
+  and only appears when you set the flag.
+- **Expiry:** set in hours (e.g. 24 = redeem within a day) or in days.
+- **WhatsApp:** Admin → WhatsApp → *Send box rewards on WhatsApp*: rare drops only (default),
+  every reward, or never.
+- **Midnight reset:** happens in the campaign timezone. New campaigns default to the admin's browser timezone.
+- **7-day calendar:** a public week strip (real dates, ✅ / 📦 / 🔒) shows before sign-in. After opening,
+  the box is locked with a countdown to the next drop.
+- **Visits:** `daily_visits` records unique visitors per day. Analytics shows unique opens vs. visitors
+  and the repeat visit rate.
 
 ## The DropEngine (integrity core)
 
@@ -117,9 +143,13 @@ If you instead host the API on a separate subdomain, set
 
 ## API surface
 
-Public: `GET /api/health`, `GET /api/campaigns/active`, `POST /api/enroll`,
-`GET /api/me/calendar`, `POST /api/boxes/:dropId/open`, `GET /api/me/rewards`,
-`POST /api/rewards/:id/redeem`, `GET|POST /api/whatsapp/webhook`.
+Public: `GET /api/health`, `GET /api/campaigns/active`, `GET /api/lead/check`,
+`POST /api/lead`, `POST /api/verify`, `POST /api/resend`, `GET /api/me`, `POST /api/me/logout`,
+`GET /api/me/coupons`, `GET /api/me/calendar`, `POST /api/boxes/:dropId/open`, `GET /api/me/rewards`,
+`GET|POST /api/whatsapp/webhook`. Customers authenticate with the `X-User-Token` header returned by
+`/api/verify`.
 
-Admin (`Bearer` token): `/api/admin/{login,logout,brand,vouchers,campaigns,drops,
-users,reward-issues,stats,analytics,activity,whatsapp/*}`.
+Admin auth: `POST /api/admin/auth/{request,verify,resend,logout}`, `GET /api/admin/auth/me`.
+Admin (`Bearer` token): `/api/admin/{brand,upload,vouchers,campaigns,drops,users,records,
+reward-issues,redeem/lookup,redeem/claim,stats,analytics,activity,whatsapp/*}` — WhatsApp covers
+settings, status, templates (CRUD), opt-outs, recipients, broadcast and test.
